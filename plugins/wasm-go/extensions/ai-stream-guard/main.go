@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
@@ -32,6 +33,9 @@ const (
 	bypassOversizeEvent  = "oversize_event"
 	bypassTooManyChoices = "too_many_choices"
 	bypassParseError     = "parse_error"
+	// The HTTP context does not expose its id (wasm-go without ContextID):
+	// the timed detectors cannot run for this stream.
+	bypassNoContextID = "no_context_id"
 )
 
 func main() {}
@@ -40,11 +44,10 @@ func init() {
 	wrapper.SetCtx(
 		pluginName,
 		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
-		// An invalid rule is skipped (or keeps its last good copy) instead of
-		// failing the whole plugin and with it every route of a starting gateway.
-		wrapper.PrePluginStartOrReload[pluginConfig](isolateRules),
+		wrapper.PrePluginStartOrReload[pluginConfig](beforePluginStart),
 		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamingResponseBody(onHttpStreamingResponseBody),
+		wrapper.ProcessStreamDone(onHttpStreamDone),
 	)
 }
 
@@ -61,16 +64,44 @@ type guardStream struct {
 	framer   *stream.Framer
 	meta     stream.Meta
 	states   []detector.StreamState
+	timed    []detector.TimedState // the subset of states that also run on the tick
 	mode     mode
 	bypassed map[string]bool
+	// id and watched: the stream's entry in the watch table (watch.go).
+	id      uint32
+	watched bool
 }
 
 func newGuardStream(cfg pluginConfig) *guardStream {
 	g := &guardStream{framer: stream.NewFramer(), bypassed: map[string]bool{}}
 	for _, d := range cfg.detectors {
-		g.states = append(g.states, d.NewStream())
+		st := d.NewStream()
+		g.states = append(g.states, st)
+		if ts, ok := st.(detector.TimedState); ok {
+			g.timed = append(g.timed, ts)
+		}
 	}
 	return g
+}
+
+// onData records progress: a complete SSE event with a data field.
+func (g *guardStream) onData(now time.Time) {
+	for _, ts := range g.timed {
+		ts.OnData(now)
+	}
+}
+
+// onTick runs the timed detectors; the first verdict wins.
+func (g *guardStream) onTick(now time.Time) *detector.Verdict {
+	if g.mode != modeInspecting {
+		return nil
+	}
+	for _, ts := range g.timed {
+		if v := ts.OnTick(now); v != nil {
+			return v
+		}
+	}
+	return nil
 }
 
 func onHttpResponseHeaders(ctx wrapper.HttpContext, cfg pluginConfig) types.Action {
@@ -89,8 +120,39 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, cfg pluginConfig) types.Acti
 	}
 	// The guard may end the body early; a stale length would corrupt it.
 	_ = proxywasm.RemoveHttpResponseHeader("content-length")
-	ctx.SetContext(ctxGuard, newGuardStream(cfg))
+	g := newGuardStream(cfg)
+	g.meta.DefaultObject = objectForPath(ctx.Path())
+	ctx.SetContext(ctxGuard, g)
+	if len(g.timed) > 0 {
+		// The clocks start here, at the response headers: a non-streaming
+		// answer never gets this far (it is not text/event-stream), and time
+		// before any response headers is not the guard's to judge.
+		now := clock()
+		for _, ts := range g.timed {
+			ts.Start(now)
+		}
+		if !watch(ctx, cfg, g) {
+			g.timed = nil
+			recordBypass(ctx, cfg, &g.meta, g.bypassed, bypassNoContextID)
+		}
+	}
 	return types.ActionContinue
+}
+
+// objectForPath picks the object type for a cut before any chunk arrived.
+func objectForPath(path string) string {
+	if i := strings.IndexByte(path, '?'); i >= 0 {
+		path = path[:i]
+	}
+	if strings.HasSuffix(path, "/completions") && !strings.HasSuffix(path, "/chat/completions") {
+		return stream.ObjectTextCompletion
+	}
+	return stream.ObjectChatChunk
+}
+
+func onHttpStreamDone(ctx wrapper.HttpContext, _ pluginConfig) {
+	g, _ := ctx.GetContext(ctxGuard).(*guardStream)
+	unwatch(g)
 }
 
 func isEventStream(contentType string) bool {
@@ -111,18 +173,27 @@ func onHttpStreamingResponseBody(ctx wrapper.HttpContext, cfg pluginConfig, chun
 
 	events, overflow := g.framer.Feed(chunk)
 	out := make([]byte, 0, len(chunk))
+	now := clock()
 	for _, raw := range events {
 		out = append(out, raw...)
+		if len(g.timed) > 0 && stream.HasData(raw) {
+			g.onData(now)
+		}
 		if v := g.inspect(ctx, cfg, raw); v != nil {
 			return g.cut(ctx, cfg, v, out)
 		}
 	}
 	if overflow {
 		g.mode = modeBypass
+		// Unframed bytes from here on: progress can no longer be seen, so
+		// the timed detectors must stop rather than fire on a live stream.
+		unwatch(g)
 		recordBypass(ctx, cfg, &g.meta, g.bypassed, bypassOversizeEvent)
 		out = append(out, g.framer.Take()...)
 	}
 	if endOfStream {
+		// The upstream is done; whatever the client takes to drain is not a stall.
+		unwatch(g)
 		out = append(out, g.framer.Take()...)
 	}
 	return out
@@ -149,18 +220,26 @@ func (g *guardStream) inspect(ctx wrapper.HttpContext, cfg pluginConfig, raw []b
 	return nil
 }
 
-// cut ends the stream: forwarded holds every event up to and including the
-// one that fired. They are injected together with the terminal bytes in ONE
-// call and the callback returns empty: mixing a returned prefix with an
-// injected suffix could reorder bytes.
+// cut ends the stream. Inside a body callback, forwarded holds every event up
+// to and including the one that fired; they are injected together with the
+// terminal bytes in ONE call and the callback returns empty: mixing a
+// returned prefix with an injected suffix could reorder bytes. From the tick
+// (timed detectors) forwarded is nil: everything complete was already sent,
+// and an incomplete event held by the framer is dropped, because half an
+// event followed by the terminal chunk would be malformed.
+//
+// Reporting comes first: Envoy completes the stream inside the inject (stream
+// done, then the access log), so ai_log attributes written after it are lost.
 func (g *guardStream) cut(ctx wrapper.HttpContext, cfg pluginConfig, v *detector.Verdict, forwarded []byte) []byte {
 	g.mode = modeCut
+	unwatch(g)
 	g.framer.Take()
 	payload := append(forwarded, stream.TerminalBytes(&g.meta, cfg.cutoff)...)
 	reportCut(ctx, cfg, &g.meta, v)
-	if err := proxywasm.InjectEncodedDataToFilterChain(payload, true); err != nil {
-		// Fall back to replacing this chunk: the client still gets a clean
-		// ending, but the stream stays open until upstream finishes.
+	if err := injectEncoded(payload, true); err != nil {
+		// Inside a callback, fall back to replacing this chunk: the client
+		// still gets a clean ending, but the stream stays open until upstream
+		// finishes. From the tick there is no chunk to replace.
 		log.Warnf("%s: inject failed, returning terminal chunk inline: %v", pluginName, err)
 		return payload
 	}
@@ -170,7 +249,9 @@ func (g *guardStream) cut(ctx wrapper.HttpContext, cfg pluginConfig, v *detector
 func reportCut(ctx wrapper.HttpContext, cfg pluginConfig, meta *stream.Meta, v *detector.Verdict) {
 	ctx.SetUserAttribute(attrPrefix+"detector", v.Detector)
 	ctx.SetUserAttribute(attrPrefix+"action", string(v.Action))
-	ctx.SetUserAttribute(attrPrefix+"choice", v.Choice)
+	if v.Choice >= 0 {
+		ctx.SetUserAttribute(attrPrefix+"choice", v.Choice)
+	}
 	var details strings.Builder
 	for _, a := range v.Attrs {
 		ctx.SetUserAttribute(attrPrefix+a.Key, a.Value)
@@ -186,8 +267,12 @@ func reportCut(ctx wrapper.HttpContext, cfg pluginConfig, meta *stream.Meta, v *
 	route, cluster := routeAndCluster()
 	incrementCounter(cfg, fmt.Sprintf("route.%s.upstream.%s.model.%s.detector.%s.metric.stream_guard_cutoff",
 		route, cluster, modelLabel(meta), v.Detector))
-	log.Warnf("%s: cut stream detector=%s reason=%s choice=%d model=%s%s",
-		pluginName, v.Detector, v.Reason, v.Choice, meta.Model, details.String())
+	choice := ""
+	if v.Choice >= 0 {
+		choice = fmt.Sprintf(" choice=%d", v.Choice)
+	}
+	log.Warnf("%s: cut stream detector=%s reason=%s%s model=%s%s",
+		pluginName, v.Detector, v.Reason, choice, meta.Model, details.String())
 }
 
 // recordBypass counts a bypass reason once per stream (seen may be nil when
@@ -237,7 +322,14 @@ func incrementCounter(cfg pluginConfig, name string) {
 	c.Increment(1)
 }
 
-func isolateRules(ctx wrapper.PluginContext) error {
+// beforePluginStart runs before every plugin start or reload, ahead of config
+// parsing.
+func beforePluginStart(ctx wrapper.PluginContext) error {
+	// An invalid rule is skipped (or keeps its last good copy) instead of
+	// failing the whole plugin and with it every route of a starting gateway.
 	ctx.EnableRuleLevelConfigIsolation()
+	// wasm-go drops registered ticks on every start; parsing registers ours
+	// again if any config has a timed detector.
+	resetWatchTick()
 	return nil
 }

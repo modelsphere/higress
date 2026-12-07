@@ -21,9 +21,16 @@ type Meta struct {
 	Object  string
 	Created string // raw JSON number, copied verbatim
 	Model   string
+	// DefaultObject is the object type assumed when the stream is cut before
+	// any chunk arrived (ObjectChatChunk or ObjectTextCompletion); the
+	// framework sets it from the request path.
+	DefaultObject string
 	// choices maps every choice index seen to whether it already finished.
 	choices map[int]bool
 }
+
+// SeenChoices reports whether any chunk with choices has been parsed.
+func (m *Meta) SeenChoices() bool { return len(m.choices) > 0 }
 
 // Unfinished returns the indexes of seen choices without a finish_reason, in
 // ascending order.
@@ -116,6 +123,13 @@ func ParseEvent(raw []byte, meta *Meta) ParseResult {
 		}
 	}
 	return res
+}
+
+// HasData reports whether a raw SSE event has a data field. Comments
+// (": keep-alive") and events with only event/id/retry lines have none.
+func HasData(raw []byte) bool {
+	_, ok := eventData(raw)
+	return ok
 }
 
 // eventData returns the joined data field of a raw SSE event (multiple data

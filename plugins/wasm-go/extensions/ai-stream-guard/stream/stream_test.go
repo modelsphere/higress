@@ -294,3 +294,62 @@ func TestTerminalEscapesStrings(t *testing.T) {
 		t.Fatal("missing created must default to 0")
 	}
 }
+
+// ---- timed detectors' support ----
+
+func TestHasData(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"data: {\"a\":1}\n\n":            true,
+		"data: [DONE]\n\n":               true,
+		"event: x\ndata: y\n\n":          true,
+		"data:\n\n":                      true, // an empty data field is still a data event
+		": keep-alive\n\n":               false,
+		":\n\n":                          false,
+		"event: ping\n\n":                false,
+		"id: 7\nretry: 100\n\n":          false,
+		"  data: indented is not data\n": false,
+	} {
+		if got := HasData([]byte(raw)); got != want {
+			t.Errorf("HasData(%q) = %v, want %v", raw, got, want)
+		}
+	}
+}
+
+// A cut before any chunk (first_token_timeout) opens choice 0 with a role
+// chunk, then finishes it: a converter needs the role to start the answer.
+func TestTerminalBeforeAnyChunkChat(t *testing.T) {
+	m := Meta{DefaultObject: ObjectChatChunk}
+	b := TerminalBytes(&m, Cutoff{FinishReason: "content_filter"})
+	want := `data: {"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n" +
+		`data: {"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}` + "\n\n" + doneEvent
+	if string(b) != want {
+		t.Fatalf("got  %q\nwant %q", b, want)
+	}
+}
+
+func TestTerminalBeforeAnyChunkCompletions(t *testing.T) {
+	m := Meta{DefaultObject: ObjectTextCompletion}
+	evs := decodeEvents(t, TerminalBytes(&m, Cutoff{FinishReason: "content_filter", Message: "x"}))
+	if len(evs) != 2 {
+		t.Fatalf("want message + terminal and no role chunk, got %d: %v", len(evs), evs)
+	}
+	for _, e := range evs {
+		if e["object"] != ObjectTextCompletion {
+			t.Fatalf("object: %v", e)
+		}
+	}
+	if c := evs[1]["choices"].([]any)[0].(map[string]any); c["finish_reason"] != "content_filter" || c["index"] != float64(0) {
+		t.Fatalf("terminal: %v", c)
+	}
+}
+
+// Chunks without choices (an error object) still leave nothing to finish, so
+// choice 0 stands in; but an envelope seen earlier is kept.
+func TestTerminalNoChoicesKeepsEnvelope(t *testing.T) {
+	m := Meta{DefaultObject: ObjectChatChunk}
+	parse(t, &m, `data: {"id":"x","object":"chat.completion.chunk","model":"q","choices":[]}`)
+	evs := decodeEvents(t, TerminalBytes(&m, Cutoff{FinishReason: "stop"}))
+	if len(evs) != 2 || evs[0]["id"] != "x" || evs[1]["model"] != "q" {
+		t.Fatalf("got %v", evs)
+	}
+}
