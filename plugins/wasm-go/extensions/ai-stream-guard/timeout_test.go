@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -48,6 +49,8 @@ func startTimed(t *testing.T, config, path string, respHeaders [][2]string) test
 }
 
 const chatPath = "/v1/chat/completions"
+
+var errInjectTest = errors.New("inject refused (test)")
 
 func roleChunk() string {
 	return `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1763520000,"model":"qwen3","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}` + "\n\n"
@@ -277,4 +280,19 @@ func TestTickRegisteredOnEveryStart(t *testing.T) {
 			}
 		})
 	}
+}
+
+// If the inject from the tick fails, the ending is not lost: the next body
+// callback delivers it, and everything after that is dropped.
+func TestTickInjectFailureDefersTerminal(t *testing.T) {
+	fc := timedSetup(t)
+	host := startTimed(t, timeoutConfig, chatPath, sseHeaders)
+	body(t, host, content("a"), false)
+	injectEncoded = func([]byte, bool) error { return errInjectTest }
+	fc.advance(2 * time.Second)
+	watchTick()
+	require.Equal(t, "stall_timeout", aiLog(t, host)["stream_guard_detector"])
+	require.Empty(t, watched)
+	require.Equal(t, terminalContentFilter, body(t, host, content("late"), false), "deferred ending delivered")
+	require.Equal(t, "", body(t, host, content("later"), false), "then the rest is dropped")
 }

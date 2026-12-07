@@ -70,6 +70,9 @@ type guardStream struct {
 	// id and watched: the stream's entry in the watch table (watch.go).
 	id      uint32
 	watched bool
+	// pending: terminal bytes a cut from the tick could not inject; the next
+	// body callback delivers them instead.
+	pending []byte
 }
 
 func newGuardStream(cfg pluginConfig) *guardStream {
@@ -166,6 +169,10 @@ func onHttpStreamingResponseBody(ctx wrapper.HttpContext, cfg pluginConfig, chun
 	}
 	switch g.mode {
 	case modeCut:
+		if p := g.pending; p != nil {
+			g.pending = nil
+			return p
+		}
 		return []byte{}
 	case modeBypass:
 		return chunk
@@ -173,7 +180,10 @@ func onHttpStreamingResponseBody(ctx wrapper.HttpContext, cfg pluginConfig, chun
 
 	events, overflow := g.framer.Feed(chunk)
 	out := make([]byte, 0, len(chunk))
-	now := clock()
+	var now time.Time
+	if len(g.timed) > 0 {
+		now = clock()
+	}
 	for _, raw := range events {
 		out = append(out, raw...)
 		if len(g.timed) > 0 && stream.HasData(raw) {
@@ -237,9 +247,19 @@ func (g *guardStream) cut(ctx wrapper.HttpContext, cfg pluginConfig, v *detector
 	payload := append(forwarded, stream.TerminalBytes(&g.meta, cfg.cutoff)...)
 	reportCut(ctx, cfg, &g.meta, v)
 	if err := injectEncoded(payload, true); err != nil {
+		if forwarded == nil {
+			// From the tick there is no chunk to replace, and the SDK offers
+			// no HTTP stream reset (CloseDownstream/CloseUpstream act on TCP
+			// connections only). Deliver the ending with whatever the
+			// upstream sends next; until then the gateway's idle timeout is
+			// the bound.
+			log.Warnf("%s: inject from tick failed, terminal chunk deferred to the next body callback: %v", pluginName, err)
+			g.pending = payload
+			return nil
+		}
 		// Inside a callback, fall back to replacing this chunk: the client
 		// still gets a clean ending, but the stream stays open until upstream
-		// finishes. From the tick there is no chunk to replace.
+		// finishes.
 		log.Warnf("%s: inject failed, returning terminal chunk inline: %v", pluginName, err)
 		return payload
 	}

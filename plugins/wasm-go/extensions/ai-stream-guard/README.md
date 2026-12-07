@@ -136,6 +136,8 @@ route.<route>.upstream.<cluster>.model.<model>.detector.<name>.metric.stream_gua
 route.<route>.upstream.<cluster>.model.<model>.reason.<reason>.metric.stream_guard_bypass
 ```
 
+`<model>` is taken from the stream's chunks, so a `first_token_timeout` cut (no chunk yet) counts under model `-`: group alerts by `<route>`, which on a per-model route identifies the model.
+
 Each cut also writes one `warn` log line with the detector, the reason and the detector's attributes.
 
 ## Configuration Examples
