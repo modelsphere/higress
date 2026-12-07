@@ -296,3 +296,209 @@ func TestTickInjectFailureDefersTerminal(t *testing.T) {
 	require.Equal(t, terminalContentFilter, body(t, host, content("late"), false), "deferred ending delivered")
 	require.Equal(t, "", body(t, host, content("later"), false), "then the rest is dropped")
 }
+
+// --- Streaming requests: the first-token clock starts when the request goes
+// upstream, so engines that hold their headers until the first token (SGLang
+// >= 0.5.10) are timed too.
+
+const (
+	streamReq    = `{"model":"qwen3","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	firstTokenOK = `{"detectors":[{"type":"first_token_timeout","timeout_ms":3000}]}`
+)
+
+// startRequest sends request headers and body, but no response yet.
+func startRequest(t *testing.T, config, path, reqBody string) test.TestHost {
+	t.Helper()
+	host, status := test.NewTestHost(json.RawMessage(config))
+	require.Equal(t, types.OnPluginStartStatusOK, status)
+	t.Cleanup(host.Reset)
+	require.NoError(t, host.SetRouteName("r1"))
+	require.NoError(t, host.SetClusterName("c1"))
+	host.CallOnHttpRequestHeaders([][2]string{{":authority", "example.com"}, {":path", path}, {":method", "POST"},
+		{"content-type", "application/json"}})
+	require.Equal(t, types.ActionContinue, host.CallOnHttpRequestBody([]byte(reqBody)))
+	return host
+}
+
+func TestFirstTokenBeforeHeadersRepliesTimeout(t *testing.T) {
+	fc := timedSetup(t)
+	host := startRequest(t, timeoutConfig, chatPath, streamReq)
+	require.Len(t, watched, 1, "a streaming request is watched before any response")
+	fc.advance(2999 * time.Millisecond)
+	watchTick()
+	require.Nil(t, host.GetLocalResponse(), "not yet")
+
+	fc.advance(time.Millisecond)
+	watchTick()
+	r := host.GetLocalResponse()
+	require.NotNil(t, r, "no response headers yet: a local reply, not a cut")
+	require.EqualValues(t, 504, r.StatusCode)
+	require.Equal(t, "ai_stream_guard.first_token_timeout", r.StatusCodeDetail)
+	require.Contains(t, r.Headers, [2]string{"content-type", "application/json"})
+	var errBody struct {
+		Error struct{ Message, Type, Code string }
+	}
+	require.NoError(t, json.Unmarshal(r.Data, &errBody), string(r.Data))
+	require.Equal(t, "first_token_timeout", errBody.Error.Code)
+	require.Equal(t, "server_error", errBody.Error.Type)
+	require.Contains(t, errBody.Error.Message, "3000ms")
+
+	log := aiLog(t, host)
+	require.Equal(t, "first_token_timeout", log["stream_guard_detector"])
+	require.EqualValues(t, 504, log["stream_guard_status"])
+	require.EqualValues(t, 3000, log["stream_guard_gap_ms"])
+	require.EqualValues(t, 0, log["stream_guard_data_events"])
+	v, err := host.GetCounterMetric("route.r1.upstream.c1.model.-.detector.first_token_timeout.metric.stream_guard_cutoff")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, v, "same counter as a cut, so one alert covers both")
+	require.Empty(t, watched)
+
+	// The reply passes back through the plugin; nothing fires again.
+	host.CallOnHttpResponseHeaders([][2]string{{":status", "504"}, {"content-type", "application/json"}})
+	fc.advance(time.Hour)
+	watchTick()
+	v, _ = host.GetCounterMetric("route.r1.upstream.c1.model.-.detector.first_token_timeout.metric.stream_guard_cutoff")
+	require.EqualValues(t, 1, v)
+	require.Empty(t, host.GetResponseBody(), "no stream bytes injected")
+}
+
+// Headers before the deadline: the existing path takes over, and its clock
+// is still the one started at the request.
+func TestHeadersBeforeDeadlineSwitchToCut(t *testing.T) {
+	fc := timedSetup(t)
+	host := startRequest(t, timeoutConfig, chatPath, streamReq)
+	fc.advance(2 * time.Second)
+	host.CallOnHttpResponseHeaders(sseHeaders)
+	require.Len(t, watched, 1)
+	fc.advance(999 * time.Millisecond)
+	watchTick()
+	require.Empty(t, aiLog(t, host)["stream_guard_detector"])
+
+	fc.advance(time.Millisecond)
+	watchTick()
+	require.Nil(t, host.GetLocalResponse(), "headers are out: cut the stream, no local reply")
+	require.Contains(t, string(host.GetResponseBody()), `"finish_reason":"content_filter"`)
+	log := aiLog(t, host)
+	require.Equal(t, "first_token_timeout", log["stream_guard_detector"])
+	require.EqualValues(t, 3000, log["stream_guard_gap_ms"], "measured from the request, not the headers")
+	require.NotContains(t, log, "stream_guard_status")
+}
+
+// After the headers, a streaming request armed at the request behaves like
+// any inspected stream: first data settles the first token, then stall runs.
+func TestArmedAtRequestThenStall(t *testing.T) {
+	fc := timedSetup(t)
+	host := startRequest(t, timeoutConfig, chatPath, streamReq)
+	fc.advance(time.Second)
+	host.CallOnHttpResponseHeaders(sseHeaders)
+	require.Equal(t, content("a"), body(t, host, content("a"), false))
+	fc.advance(1999 * time.Millisecond)
+	watchTick()
+	require.Empty(t, aiLog(t, host)["stream_guard_detector"])
+	fc.advance(time.Millisecond)
+	watchTick()
+	require.Equal(t, "stall_timeout", aiLog(t, host)["stream_guard_detector"])
+	require.Equal(t, terminalContentFilter, string(host.GetResponseBody()))
+}
+
+// An armed request whose response is not an inspected stream is no longer
+// timed: the headers are out, there is nothing left to cut.
+func TestArmedThenNotInspectedUnwatches(t *testing.T) {
+	cases := map[string][][2]string{
+		"error status":    {{":status", "503"}, {"content-type", "application/json"}},
+		"JSON 200":        {{":status", "200"}, {"content-type", "application/json"}},
+		"SSE but encoded": append(append([][2]string{}, sseHeaders...), [2]string{"content-encoding", "gzip"}),
+	}
+	for name, headers := range cases {
+		t.Run(name, func(t *testing.T) {
+			fc := timedSetup(t)
+			host := startRequest(t, timeoutConfig, chatPath, streamReq)
+			require.Len(t, watched, 1)
+			host.CallOnHttpResponseHeaders(headers)
+			require.Empty(t, watched)
+			fc.advance(time.Hour)
+			watchTick()
+			require.Nil(t, host.GetLocalResponse())
+			require.Empty(t, aiLog(t, host)["stream_guard_detector"])
+		})
+	}
+}
+
+// Non-streaming requests are never armed at the request, however long the
+// answer takes.
+func TestNonStreamRequestNeverArmed(t *testing.T) {
+	bodies := map[string]string{
+		"stream false":  `{"model":"qwen3","stream":false,"messages":[]}`,
+		"no stream key": `{"model":"qwen3","messages":[]}`,
+		"stream string": `{"model":"qwen3","stream":"yes"}`,
+		"not JSON":      `stream=true`,
+		"empty":         ``,
+	}
+	for name, reqBody := range bodies {
+		t.Run(name, func(t *testing.T) {
+			fc := timedSetup(t)
+			host := startRequest(t, timeoutConfig, chatPath, reqBody)
+			require.Empty(t, watched)
+			fc.advance(time.Hour)
+			watchTick()
+			require.Nil(t, host.GetLocalResponse())
+			host.CallOnHttpResponseHeaders([][2]string{{":status", "200"}, {"content-type", "application/json"}})
+			require.Empty(t, watched)
+		})
+	}
+}
+
+// The request body is read only when first_token_timeout is configured.
+func TestRequestBodyReadOnlyForFirstToken(t *testing.T) {
+	cases := map[string]struct {
+		config string
+		want   types.Action
+	}{
+		"first_token_timeout": {firstTokenOK, types.HeaderStopIteration},
+		"stall only":          {`{"detectors":[{"type":"stall_timeout","timeout_ms":2000}]}`, types.ActionContinue},
+		"repetition only":     {loopConfig, types.ActionContinue},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			fc := timedSetup(t)
+			host, status := test.NewTestHost(json.RawMessage(c.config))
+			require.Equal(t, types.OnPluginStartStatusOK, status)
+			t.Cleanup(host.Reset)
+			got := host.CallOnHttpRequestHeaders([][2]string{{":authority", "example.com"}, {":path", chatPath},
+				{":method", "POST"}, {"content-type", "application/json"}})
+			require.Equal(t, c.want, got)
+			host.CallOnHttpRequestBody([]byte(streamReq))
+			if c.want == types.ActionContinue {
+				require.Empty(t, watched, "stall alone does not arm at the request")
+			}
+			fc.advance(time.Hour)
+			watchTick()
+			if c.want == types.ActionContinue {
+				require.Nil(t, host.GetLocalResponse())
+			}
+		})
+	}
+}
+
+// A client that leaves before any response takes its request out of the table.
+func TestStreamDoneBeforeHeadersUnwatches(t *testing.T) {
+	fc := timedSetup(t)
+	host := startRequest(t, timeoutConfig, chatPath, streamReq)
+	require.Len(t, watched, 1)
+	host.CompleteHttp()
+	require.Empty(t, watched)
+	fc.advance(time.Hour)
+	watchTick()
+	require.Empty(t, aiLog(t, host)["stream_guard_detector"])
+}
+
+// The completions endpoint is armed the same way.
+func TestFirstTokenBeforeHeadersCompletions(t *testing.T) {
+	fc := timedSetup(t)
+	host := startRequest(t, firstTokenOK, "/v1/completions", `{"model":"m","prompt":"x","stream":true}`)
+	fc.advance(3 * time.Second)
+	watchTick()
+	r := host.GetLocalResponse()
+	require.NotNil(t, r)
+	require.EqualValues(t, 504, r.StatusCode)
+}

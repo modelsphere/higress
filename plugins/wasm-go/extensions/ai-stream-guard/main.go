@@ -11,6 +11,7 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/log"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
+	"github.com/tidwall/gjson"
 
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector"
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/stream"
@@ -45,6 +46,8 @@ func init() {
 		pluginName,
 		wrapper.ParseOverrideConfig(parseGlobalConfig, parseRuleConfig),
 		wrapper.PrePluginStartOrReload[pluginConfig](beforePluginStart),
+		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
+		wrapper.ProcessRequestBody(onHttpRequestBody),
 		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamingResponseBody(onHttpStreamingResponseBody),
 		wrapper.ProcessStreamDone(onHttpStreamDone),
@@ -73,6 +76,9 @@ type guardStream struct {
 	// pending: terminal bytes a cut from the tick could not inject; the next
 	// body callback delivers them instead.
 	pending []byte
+	// awaitingHeaders: armed at the request, no response headers yet. A
+	// verdict now cannot cut a stream that does not exist; it answers 504.
+	awaitingHeaders bool
 }
 
 func newGuardStream(cfg pluginConfig) *guardStream {
@@ -107,38 +113,82 @@ func (g *guardStream) onTick(now time.Time) *detector.Verdict {
 	return nil
 }
 
+// onHttpRequestHeaders skips the request body unless first_token_timeout
+// needs it: reading it makes the wrapper hold the request until it is whole.
+func onHttpRequestHeaders(ctx wrapper.HttpContext, cfg pluginConfig) types.Action {
+	if !cfg.firstToken {
+		ctx.DontReadRequestBody()
+	}
+	return types.ActionContinue
+}
+
+// onHttpRequestBody arms the timed detectors for a streaming request
+// ("stream": true) as it goes upstream, so first_token_timeout also covers
+// engines that hold their response headers until the first token (SGLang
+// >= 0.5.10). Other requests keep the clock at the response headers; a
+// non-streaming request is never timed.
+func onHttpRequestBody(ctx wrapper.HttpContext, cfg pluginConfig, body []byte) types.Action {
+	// Only called with first_token_timeout configured (see onHttpRequestHeaders).
+	if !gjson.GetBytes(body, "stream").Bool() {
+		return types.ActionContinue
+	}
+	g := newGuardStream(cfg)
+	g.meta.DefaultObject = objectForPath(ctx.Path())
+	g.awaitingHeaders = true
+	ctx.SetContext(ctxGuard, g)
+	g.arm(ctx, cfg)
+	return types.ActionContinue
+}
+
+// arm starts the clocks of the timed detectors and admits g to the watch table.
+func (g *guardStream) arm(ctx wrapper.HttpContext, cfg pluginConfig) {
+	if len(g.timed) == 0 {
+		return
+	}
+	now := clock()
+	for _, ts := range g.timed {
+		ts.Start(now)
+	}
+	if !watch(ctx, cfg, g) {
+		g.timed = nil
+		recordBypass(ctx, cfg, &g.meta, g.bypassed, bypassNoContextID)
+	}
+}
+
 func onHttpResponseHeaders(ctx wrapper.HttpContext, cfg pluginConfig) types.Action {
+	// Armed at the request: the response is here, so a verdict from now on
+	// cuts the stream (or there is nothing left to time).
+	armed, _ := ctx.GetContext(ctxGuard).(*guardStream)
+	if armed != nil {
+		armed.awaitingHeaders = false
+	}
 	status, _ := proxywasm.GetHttpResponseHeader(":status")
 	contentType, _ := proxywasm.GetHttpResponseHeader("content-type")
 	if status != "200" || !isEventStream(contentType) {
+		unwatch(armed)
 		ctx.DontReadResponseBody()
 		return types.ActionContinue
 	}
 	// Any content-encoding (even identity): the wrapper treats such bodies as
 	// binary and never calls the body callback, so record why we stand aside.
 	if enc, _ := proxywasm.GetHttpResponseHeader("content-encoding"); enc != "" {
+		unwatch(armed)
 		recordBypass(ctx, cfg, &stream.Meta{}, nil, bypassEncoded)
 		ctx.DontReadResponseBody()
 		return types.ActionContinue
 	}
 	// The guard may end the body early; a stale length would corrupt it.
 	_ = proxywasm.RemoveHttpResponseHeader("content-length")
+	if armed != nil {
+		// The clocks keep running from the request.
+		return types.ActionContinue
+	}
 	g := newGuardStream(cfg)
 	g.meta.DefaultObject = objectForPath(ctx.Path())
 	ctx.SetContext(ctxGuard, g)
-	if len(g.timed) > 0 {
-		// The clocks start here, at the response headers: a non-streaming
-		// answer never gets this far (it is not text/event-stream), and time
-		// before any response headers is not the guard's to judge.
-		now := clock()
-		for _, ts := range g.timed {
-			ts.Start(now)
-		}
-		if !watch(ctx, cfg, g) {
-			g.timed = nil
-			recordBypass(ctx, cfg, &g.meta, g.bypassed, bypassNoContextID)
-		}
-	}
+	// Not armed at the request: the clocks start at the response headers. A
+	// non-streaming answer never gets this far (it is not text/event-stream).
+	g.arm(ctx, cfg)
 	return types.ActionContinue
 }
 
@@ -264,6 +314,29 @@ func (g *guardStream) cut(ctx wrapper.HttpContext, cfg pluginConfig, v *detector
 		return payload
 	}
 	return []byte{}
+}
+
+// timeoutReplyStatus answers a streaming request whose first token is overdue
+// before any response headers: there is no stream to cut yet.
+const timeoutReplyStatus = 504
+
+// reject ends a stream that has no response headers yet with a local 504
+// and an OpenAI-style error body. Envoy sends the reply through the filter
+// chain once the current VM call returns, and tearing the stream down cancels
+// the upstream request. Reporting is the same as for a cut, plus
+// stream_guard_status.
+func (g *guardStream) reject(ctx wrapper.HttpContext, cfg pluginConfig, v *detector.Verdict) {
+	g.mode = modeCut
+	g.awaitingHeaders = false
+	unwatch(g)
+	ctx.SetUserAttribute(attrPrefix+"status", timeoutReplyStatus)
+	reportCut(ctx, cfg, &g.meta, v)
+	body := fmt.Sprintf(`{"error":{"message":%q,"type":"server_error","param":null,"code":%q}}`,
+		pluginName+": "+v.Reason, v.Detector)
+	headers := [][2]string{{"content-type", "application/json"}}
+	if err := sendLocalReply(timeoutReplyStatus, "ai_stream_guard."+v.Detector, headers, []byte(body), -1); err != nil {
+		log.Warnf("%s: %s reply failed, the gateway's idle timeout remains the bound: %v", pluginName, v.Detector, err)
+	}
 }
 
 func reportCut(ctx wrapper.HttpContext, cfg pluginConfig, meta *stream.Meta, v *detector.Verdict) {

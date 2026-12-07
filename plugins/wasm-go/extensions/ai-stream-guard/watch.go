@@ -24,6 +24,10 @@ var clock = time.Now
 // which completes the stream (stream done, access log) inside this call.
 var injectEncoded = proxywasm.InjectEncodedDataToFilterChain
 
+// sendLocalReply answers a stream that has no response headers yet. A
+// variable so tests can see the call.
+var sendLocalReply = proxywasm.SendHttpResponseWithDetail
+
 type watchEntry struct {
 	ctx wrapper.HttpContext
 	cfg pluginConfig
@@ -92,6 +96,10 @@ func watchTick() {
 		unwatch(e.g)
 		if err := proxywasm.SetEffectiveContext(id); err != nil {
 			log.Warnf("%s: stream %d gone before its %s cut: %v", pluginName, id, v.Detector, err)
+			continue
+		}
+		if e.g.awaitingHeaders {
+			e.g.reject(e.ctx, e.cfg, v)
 			continue
 		}
 		e.g.cut(e.ctx, e.cfg, v, nil)

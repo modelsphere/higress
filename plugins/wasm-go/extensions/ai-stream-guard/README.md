@@ -13,7 +13,7 @@ Every detection cuts the stream; there is no observe-only mode. Enabling the plu
 Detectors in this version:
 
 - **repetition**: the model keeps emitting the same group of up to `max_period` SSE chunks. With the defaults (`max_period: 1`) this is LiteLLM's "same chunk N times in a row" check (`REPEATED_STREAMING_CHUNK_LIMIT`), generalized to periods up to 128.
-- **first_token_timeout**: no SSE data event has arrived `timeout_ms` after the response headers (queue + prefill on engines that send `200` at once, such as vLLM).
+- **first_token_timeout**: no SSE data event has arrived `timeout_ms` after a streaming request went upstream (queue + prefill). Engines that hold their response headers until the first token exists (SGLang >= 0.5.10) are covered too: if no headers have come by the deadline, the client gets a `504`.
 - **stall_timeout**: after the first data event, no further data event for `timeout_ms`: the engine stopped mid-answer.
 
 The timeouts fire even though nothing arrives: the plugin checks open streams on a 500 ms tick. See [Timeouts](#timeouts).
@@ -84,7 +84,12 @@ For one choice, the detector keeps the last `max_period` text chunks (compared e
 ## Timeouts
 
 - **Progress** is any complete SSE event that has a `data` field: text, role-only, tool calls, usage, `[DONE]`. SSE comments (`: keep-alive`, `: ping`) are **not** progress, so an engine that keeps sending keep-alives while stuck is still cut.
-- Both clocks start at the **response headers** of an inspected response (status `200`, `text/event-stream`, no `content-encoding`). Non-streaming requests are therefore never timed: their response is `application/json`, and its headers arrive with the finished body. Time before any response headers is not measured; the gateway's own idle timeout covers it.
+- **Where the clocks start.** With `first_token_timeout` configured, the plugin reads the request body (the wrapper holds the request until it is whole). A request with `"stream": true` is armed when its body has passed the plugin, on its way upstream. Any other request starts its clocks at the response headers, and only if the response is inspected (status `200`, `text/event-stream`, no `content-encoding`). Without `first_token_timeout` the body is not read and the clocks always start at the response headers.
+- **Non-streaming requests are never timed.** They are not armed at the request, and their response is `application/json`, whose headers come with the finished body.
+- The time from the request includes everything between this plugin and the engine: lower-priority plugins, connecting, and the engine's queue and prefill. The plugin sees the request after `ai-proxy` (see [Running Attributes](#running-attributes)), so a `/v1/messages` request is judged by its converted, OpenAI-form body.
+- **Before any response headers** there is no stream to cut. If `first_token_timeout` fires then, the plugin answers with a local `504` and an OpenAI-style error body (see [What the Client Receives on a Cut](#what-the-client-receives-on-a-cut)), and the upstream request is cancelled. This is the case on engines that send `200` only together with the first token, such as SGLang >= 0.5.10. On engines that send `200` at once (vLLM), the headers come first and the deadline ends the stream with a terminal chunk instead. The clock is the same in both cases.
+- When response headers arrive for an armed request, the clocks keep running from the request. If the response is not inspected (error status, JSON, encoded), the request is no longer timed.
+- A streaming request whose backend ignores `"stream": true` and answers with one JSON body is timed until those headers arrive. If that takes longer than `first_token_timeout`, it gets the `504`.
 - `first_token_timeout` only runs until the first data event; `stall_timeout` only from it on. They never overlap.
 - Resolution is the 500 ms tick: a cut happens between `timeout_ms` and `timeout_ms + 500 ms` of silence.
 - The upstream request is cancelled when the stream is cut, as for a repetition cut.
@@ -103,6 +108,7 @@ data: [DONE]
 ```
 
 - One terminal chunk per choice that has not finished yet. `id`, `object`, `created` and `model` are copied from the last upstream chunk.
+- A `first_token_timeout` before any response headers is a local reply, not a cut: status `504`, `content-type: application/json`, body `{"error":{"message":"ai-stream-guard: no first data event for <gap>ms","type":"server_error","param":null,"code":"<detector name>"}}`. Envoy's response code details read `via_wasm::<plugin name>::ai_stream_guard.<detector name>`. `ai-proxy` does not convert it, so `/v1/messages` clients get the same OpenAI-style body.
 - A cut before any chunk arrived (`first_token_timeout`) has nothing to copy: choice 0 is opened with the role-only chunk an engine would have sent first (`delta: {"role":"assistant","content":""}`; chat only), then finished. `id` and `model` are empty, `created` is `0`, and `object` follows the request path (`/completions` → `text_completion`). The role chunk lets `ai-proxy` start an Anthropic answer (`message_start`) before ending it.
 - **No usage chunk** is sent, and the gateway does not make one up. The log records `stream_guard_usage_missing: true`.
 - Anthropic (`/v1/messages`) clients see `stop_reason: "content_filter"` after `ai-proxy`'s conversion. This is not a standard Anthropic value.
@@ -125,6 +131,7 @@ Log attributes (written into `ai_log`) on a cut:
 | `stream_guard_gap_ms` | Timeouts: silence when the cut happened, in ms |
 | `stream_guard_timeout_ms` | Timeouts: the configured `timeout_ms` |
 | `stream_guard_data_events` | Timeouts: data events seen before the cut (`0` for `first_token_timeout`) |
+| `stream_guard_status` | `504` when `first_token_timeout` fired before any response headers (local reply); absent for a cut |
 | `stream_guard_usage_missing` | Always `true` on a cut |
 
 When the guard stands aside, `stream_guard_bypass` records the first reason: `encoded`, `oversize_event` (an SSE event over 1 MiB; inspection stops for the rest of the stream), `too_many_choices`, `parse_error` (that event is skipped; inspection continues) or `no_context_id` (timeouts unavailable, see [Timeouts](#timeouts)). An oversize event also stops the timeouts for that stream, since progress can no longer be seen.
@@ -136,7 +143,7 @@ route.<route>.upstream.<cluster>.model.<model>.detector.<name>.metric.stream_gua
 route.<route>.upstream.<cluster>.model.<model>.reason.<reason>.metric.stream_guard_bypass
 ```
 
-`<model>` is taken from the stream's chunks, so a `first_token_timeout` cut (no chunk yet) counts under model `-`: group alerts by `<route>`, which on a per-model route identifies the model.
+`<model>` is taken from the stream's chunks, so a `first_token_timeout` cut (no chunk yet) counts under model `-`: group alerts by `<route>`, which on a per-model route identifies the model. A `first_token_timeout` 504 counts in the same `stream_guard_cutoff` counter as a cut, so one alert covers both engine styles. The 504 also shows up in Envoy's own `5xx` counters and in the access log as response code `504`.
 
 Each cut also writes one `warn` log line with the detector, the reason and the detector's attributes.
 

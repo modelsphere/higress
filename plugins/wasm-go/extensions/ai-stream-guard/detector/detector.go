@@ -73,8 +73,9 @@ type StreamState interface {
 }
 
 // TimedState is implemented by stream states that can fire when nothing
-// arrives. The framework calls Start once, when the response is admitted for
-// inspection; OnData for every complete SSE event that has a data field
+// arrives. The framework calls Start once, when the stream's clock starts:
+// when a streaming request has gone upstream, or else when the response is
+// admitted for inspection; OnData for every complete SSE event that has a data field
 // (text or not; comments are not data); and OnTick periodically until the
 // stream ends or is cut. OnTick returns nil to let the stream continue.
 type TimedState interface {

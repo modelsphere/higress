@@ -1,6 +1,7 @@
 // Package timeout holds the timed detectors: first_token_timeout fires when
-// no SSE data event has arrived some time after the response headers, and
-// stall_timeout fires when the gap since the last data event grows too long.
+// no SSE data event has arrived some time after the stream's clock started
+// (the framework decides when: see TimedState.Start), and stall_timeout fires
+// when the gap since the last data event grows too long.
 //
 // Progress is any complete SSE event that has a data field, text or not
 // (role-only, tool calls, usage, [DONE]). Comments such as ": keep-alive"
@@ -19,7 +20,7 @@ import (
 type Kind uint8
 
 const (
-	// FirstToken measures from the response headers to the first data event.
+	// FirstToken measures from Start to the first data event.
 	FirstToken Kind = iota + 1
 	// Stall measures the gap between data events, once the first has arrived.
 	Stall
@@ -70,7 +71,7 @@ func (d *Detector) NewStream() detector.StreamState { return &state{d: d} }
 type state struct {
 	d          *Detector
 	started    bool
-	last       time.Time // response headers, then the last data event
+	last       time.Time // Start, then the last data event
 	dataEvents int
 	fired      bool
 }
@@ -108,7 +109,7 @@ func (s *state) OnTick(now time.Time) *detector.Verdict {
 	s.fired = true
 	reason := fmt.Sprintf("no data event for %dms", gap.Milliseconds())
 	if s.d.kind == FirstToken {
-		reason = fmt.Sprintf("no data event %dms after the response headers", gap.Milliseconds())
+		reason = fmt.Sprintf("no first data event for %dms", gap.Milliseconds())
 	}
 	return &detector.Verdict{
 		Detector: s.d.name,

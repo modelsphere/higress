@@ -21,6 +21,9 @@ const defaultFinishReason = "content_filter"
 type pluginConfig struct {
 	detectors []detector.Detector
 	cutoff    stream.Cutoff
+	// firstToken: a first_token_timeout detector is configured, so streaming
+	// requests are armed when they go upstream (their body is read).
+	firstToken bool
 	// counters caches defined metrics; shared by the global config and the
 	// rules derived from it.
 	counters map[string]proxywasm.MetricCounter
@@ -89,6 +92,7 @@ func parseConfigOver(json gjson.Result, base pluginConfig, cfg *pluginConfig) er
 	if hasTimedDetector(out.detectors) {
 		registerWatchTick()
 	}
+	out.firstToken = hasTimeoutKind(out.detectors, timeout.FirstToken)
 	*cfg = out
 	return nil
 }
@@ -97,6 +101,15 @@ func parseConfigOver(json gjson.Result, base pluginConfig, cfg *pluginConfig) er
 func hasTimedDetector(dets []detector.Detector) bool {
 	for _, d := range dets {
 		if _, ok := d.(*timeout.Detector); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTimeoutKind(dets []detector.Detector, kind timeout.Kind) bool {
+	for _, d := range dets {
+		if td, ok := d.(*timeout.Detector); ok && td.Kind() == kind {
 			return true
 		}
 	}
