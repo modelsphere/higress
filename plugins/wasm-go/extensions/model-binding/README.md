@@ -62,12 +62,13 @@ spec:
 
 ## Gateway setup
 
-The plugin only chooses among targets the caller was already allowed to reach under that name. Its safety rests on four things outside it:
+The plugin only chooses among targets the caller was already allowed to reach under that name. Its safety rests on five things outside it:
 
 1. **Strip client copies of `x-mse-consumer` and `x-higress-llm-fleet` ahead of the wasm chain**, on every request (for example an `envoy.filters.http.header_mutation` filter inserted first). Without the strip, a client can send the target header and match a target route directly.
 2. **Each target route has its own `key-auth` rule** allowing the consumers bound to it. With the strip in place this is a second gate; without it, it's the only one.
-3. **The name route must not lead anywhere useful.** Point it at a backend with no endpoints. A request that stays there was never resolved and has no target rules, so `ai-proxy` doesn't swap the caller's key: sent on to an engine, it would arrive with the caller's own credential.
-4. **`failStrategy: FAIL_CLOSE`**, for the same reason.
+3. **Don't put a name route in the gateway's own namespace.** Higress names the routes of Ingresses in its system namespace without the namespace, so a `matchRules` entry `higress-system/<name>` never matches them: the route would run with neither key-auth's rule nor this plugin's.
+4. **The name route must not lead anywhere useful.** Point it at a backend with no endpoints. A request that stays there was never resolved and has no target rules, so `ai-proxy` doesn't swap the caller's key: sent on to an engine, it would arrive with the caller's own credential.
+5. **`failStrategy: FAIL_CLOSE`**, for the same reason.
 
 The target routes need `ai-proxy`'s `modelMapping` (for example `{"*": "<served model>"}`) when the name the caller sends isn't the name the engine serves. `ai-backend-router` looks the request up by the mapped name.
 
