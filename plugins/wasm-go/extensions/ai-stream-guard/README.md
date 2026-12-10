@@ -90,6 +90,7 @@ For one choice, the detector keeps the last `max_period` text chunks (compared e
 - **Before any response headers** there is no stream to cut. If `first_token_timeout` fires then, the plugin answers with a local `504` and an OpenAI-style error body (see [What the Client Receives on a Cut](#what-the-client-receives-on-a-cut)), and the upstream request is cancelled. This is the case on engines that send `200` only together with the first token, such as SGLang >= 0.5.10. On engines that send `200` at once (vLLM), the headers come first and the deadline ends the stream with a terminal chunk instead. The clock is the same in both cases.
 - When response headers arrive for an armed request, the clocks keep running from the request. If the response is not inspected (error status, JSON, encoded), the request is no longer timed.
 - A streaming request whose backend ignores `"stream": true` and answers with one JSON body is timed until those headers arrive. If that takes longer than `first_token_timeout`, it gets the `504`.
+- **Internal redirects (spillover):** a request replayed to another backend through an Envoy internal redirect (`custom_response`, as `higress-llm`'s spill does) is a new HTTP stream. The old one leaves the table, and the replay reads the body again and is armed afresh. So `first_token_timeout` restarts at each spill: every backend gets the full budget, and the client may wait up to one `timeout_ms` per pass.
 - `first_token_timeout` only runs until the first data event; `stall_timeout` only from it on. They never overlap.
 - Resolution is the 500 ms tick: a cut happens between `timeout_ms` and `timeout_ms + 500 ms` of silence.
 - The upstream request is cancelled when the stream is cut, as for a repetition cut.
@@ -132,6 +133,7 @@ Log attributes (written into `ai_log`) on a cut:
 | `stream_guard_timeout_ms` | Timeouts: the configured `timeout_ms` |
 | `stream_guard_data_events` | Timeouts: data events seen before the cut (`0` for `first_token_timeout`) |
 | `stream_guard_status` | `504` when `first_token_timeout` fired before any response headers (local reply); absent for a cut |
+| `stream_guard_inject_failed` | `true` if Envoy refused the cut's final write. From the tick, the ending then waits for the upstream's next chunk; inside a body callback, it replaces that chunk but the stream stays open until the upstream ends. Either way the client may wait until the gateway idle timeout |
 | `stream_guard_usage_missing` | Always `true` on a cut |
 
 When the guard stands aside, `stream_guard_bypass` records the first reason: `encoded`, `oversize_event` (an SSE event over 1 MiB; inspection stops for the rest of the stream), `too_many_choices`, `parse_error` (that event is skipped; inspection continues) or `no_context_id` (timeouts unavailable, see [Timeouts](#timeouts)). An oversize event also stops the timeouts for that stream, since progress can no longer be seen.
@@ -141,7 +143,10 @@ Counters:
 ```
 route.<route>.upstream.<cluster>.model.<model>.detector.<name>.metric.stream_guard_cutoff
 route.<route>.upstream.<cluster>.model.<model>.reason.<reason>.metric.stream_guard_bypass
+route.<route>.upstream.<cluster>.model.<model>.detector.<name>.metric.stream_guard_inject_failed
 ```
+
+`stream_guard_inject_failed` is expected to stay at zero; alert on any increase.
 
 `<model>` is taken from the stream's chunks, so a `first_token_timeout` cut (no chunk yet) counts under model `-`: group alerts by `<route>`, which on a per-model route identifies the model. A `first_token_timeout` 504 counts in the same `stream_guard_cutoff` counter as a cut, so one alert covers both engine styles. The 504 also shows up in Envoy's own `5xx` counters and in the access log as response code `504`.
 

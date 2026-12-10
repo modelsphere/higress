@@ -293,8 +293,41 @@ func TestTickInjectFailureDefersTerminal(t *testing.T) {
 	watchTick()
 	require.Equal(t, "stall_timeout", aiLog(t, host)["stream_guard_detector"])
 	require.Empty(t, watched)
+	require.Equal(t, true, aiLog(t, host)["stream_guard_inject_failed"])
+	v, err := host.GetCounterMetric("route.r1.upstream.c1.model.qwen3.detector.stall_timeout.metric.stream_guard_inject_failed")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, v)
 	require.Equal(t, terminalContentFilter, body(t, host, content("late"), false), "deferred ending delivered")
 	require.Equal(t, "", body(t, host, content("later"), false), "then the rest is dropped")
+}
+
+// Inside a body callback, a failed inject returns the ending inline; it is
+// counted too, since the stream then stays open until the upstream ends.
+func TestInlineInjectFailureCounted(t *testing.T) {
+	timedSetup(t)
+	host := startTimed(t, loopConfig, chatPath, sseHeaders)
+	injectEncoded = func([]byte, bool) error { return errInjectTest }
+	out := body(t, host, repeatChunks(512, "a"), false)
+	require.Contains(t, out, `"finish_reason":"content_filter"`, "ending returned inline")
+	log := aiLog(t, host)
+	require.Equal(t, "repetition", log["stream_guard_detector"])
+	require.Equal(t, true, log["stream_guard_inject_failed"])
+	v, err := host.GetCounterMetric("route.r1.upstream.c1.model.qwen3.detector.repetition.metric.stream_guard_inject_failed")
+	require.NoError(t, err)
+	require.EqualValues(t, 1, v)
+}
+
+// A successful cut records no inject failure.
+func TestInjectSuccessNotCounted(t *testing.T) {
+	fc := timedSetup(t)
+	host := startTimed(t, timeoutConfig, chatPath, sseHeaders)
+	body(t, host, content("a"), false)
+	fc.advance(2 * time.Second)
+	watchTick()
+	require.Equal(t, "stall_timeout", aiLog(t, host)["stream_guard_detector"])
+	require.NotContains(t, aiLog(t, host), "stream_guard_inject_failed")
+	_, err := host.GetCounterMetric("route.r1.upstream.c1.model.qwen3.detector.stall_timeout.metric.stream_guard_inject_failed")
+	require.Error(t, err, "counter never defined")
 }
 
 // --- Streaming requests: the first-token clock starts when the request goes

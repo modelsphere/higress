@@ -297,6 +297,7 @@ func (g *guardStream) cut(ctx wrapper.HttpContext, cfg pluginConfig, v *detector
 	payload := append(forwarded, stream.TerminalBytes(&g.meta, cfg.cutoff)...)
 	reportCut(ctx, cfg, &g.meta, v)
 	if err := injectEncoded(payload, true); err != nil {
+		reportInjectFailed(ctx, cfg, &g.meta, v)
 		if forwarded == nil {
 			// From the tick there is no chunk to replace, and the SDK offers
 			// no HTTP stream reset (CloseDownstream/CloseUpstream act on TCP
@@ -366,6 +367,18 @@ func reportCut(ctx wrapper.HttpContext, cfg pluginConfig, meta *stream.Meta, v *
 	}
 	log.Warnf("%s: cut stream detector=%s reason=%s%s model=%s%s",
 		pluginName, v.Detector, v.Reason, choice, meta.Model, details.String())
+}
+
+// reportInjectFailed makes a failed inject visible: the ending then waits
+// for the upstream's next chunk (from the tick) or its end (inline), so the
+// client may hang until the gateway idle timeout. The access log has not run
+// yet (the stream is still open), so ai_log is written again.
+func reportInjectFailed(ctx wrapper.HttpContext, cfg pluginConfig, meta *stream.Meta, v *detector.Verdict) {
+	ctx.SetUserAttribute(attrPrefix+"inject_failed", true)
+	_ = ctx.WriteUserAttributeToLogWithKey(wrapper.AILogKey)
+	route, cluster := routeAndCluster()
+	incrementCounter(cfg, fmt.Sprintf("route.%s.upstream.%s.model.%s.detector.%s.metric.stream_guard_inject_failed",
+		route, cluster, modelLabel(meta), v.Detector))
 }
 
 // recordBypass counts a bypass reason once per stream (seen may be nil when
