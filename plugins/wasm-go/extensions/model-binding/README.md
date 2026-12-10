@@ -78,6 +78,7 @@ The target routes need `ai-proxy`'s `modelMapping` (for example `{"*": "<served 
 - The request header `x-higress-requested-model` carries the caller's name to the upstream and the access log. Any client copy is replaced or removed.
 - Metrics, with no consumer or model name in them: `model_binding.result.<resolved|not_bound|no_consumer|failed>.requests_total`.
 - Local replies carry `x-higress-model-binding: <code>` and an OpenAI-style error body.
+- Local replies: `401 no_consumer`, `403 model_not_bound`, and `500 binding_failed` when a header change fails after the consumer resolved (setting the target, removing the model header, or setting or removing `x-higress-requested-model`). A half-rewritten request is never passed on, and it counts as `failed`, not `resolved`.
 
 ## Things to know
 

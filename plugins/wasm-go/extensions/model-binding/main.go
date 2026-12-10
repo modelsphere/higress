@@ -45,6 +45,12 @@ const (
 
 func main() {}
 
+// The header hostcalls, as variables so tests can make one fail.
+var (
+	replaceHeader = proxywasm.ReplaceHttpRequestHeader
+	removeHeader  = proxywasm.RemoveHttpRequestHeader
+)
+
 func init() {
 	wrapper.SetCtx(
 		pluginName,
@@ -82,18 +88,23 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 		replyError(http.StatusForbidden, "model_not_bound", "this model name is not available to the caller")
 		return types.ActionPause
 	}
-	if err := proxywasm.ReplaceHttpRequestHeader(targetHeader, target); err != nil {
-		config.metrics.result(resultFailed)
-		log.Errorf("[%s] cannot set %s: %v", pluginName, targetHeader, err)
-		replyError(http.StatusInternalServerError, "binding_failed", "the request could not be routed")
-		return types.ActionPause
-	}
+	// Every header change must succeed, or the request is refused: a request
+	// that kept its model header next to the target header, or a client copy
+	// of the requested-model header, must not be counted or routed as
+	// resolved.
 	name, _ := proxywasm.GetHttpRequestHeader(modelHeader)
-	_ = proxywasm.RemoveHttpRequestHeader(modelHeader)
+	if err := replaceHeader(targetHeader, target); err != nil {
+		return bindingFailed(config, "set "+targetHeader, err)
+	}
+	if err := removeHeader(modelHeader); err != nil {
+		return bindingFailed(config, "remove "+modelHeader, err)
+	}
 	if name != "" {
-		_ = proxywasm.ReplaceHttpRequestHeader(requestedHeader, name)
-	} else {
-		_ = proxywasm.RemoveHttpRequestHeader(requestedHeader)
+		if err := replaceHeader(requestedHeader, name); err != nil {
+			return bindingFailed(config, "set "+requestedHeader, err)
+		}
+	} else if err := removeHeader(requestedHeader); err != nil {
+		return bindingFailed(config, "remove "+requestedHeader, err)
 	}
 	ctx.SetUserAttribute(logName, name)
 	ctx.SetUserAttribute(logTarget, target)
@@ -102,6 +113,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	}
 	config.metrics.result(resultResolved)
 	return types.ActionContinue
+}
+
+// bindingFailed refuses a request whose headers could not be rewritten.
+func bindingFailed(config Config, op string, err error) types.Action {
+	config.metrics.result(resultFailed)
+	log.Errorf("[%s] cannot %s: %v", pluginName, op, err)
+	replyError(http.StatusInternalServerError, "binding_failed", "the request could not be routed")
+	return types.ActionPause
 }
 
 func replyError(status int, code, message string) {

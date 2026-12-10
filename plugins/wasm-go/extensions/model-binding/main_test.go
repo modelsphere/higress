@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
@@ -243,4 +244,56 @@ func TestInvalidRuleIsIsolated(t *testing.T) {
 		_, ok := header(host.GetRequestHeaders(), targetHeader)
 		require.False(t, ok)
 	})
+}
+
+// A header change that fails after the consumer resolved refuses the request
+// (500 binding_failed, counted as failed), never counts it as resolved. Go
+// mode only: the failures are injected through the hostcall variables.
+func TestHeaderFailureRefuses(t *testing.T) {
+	errHost := errors.New("refused (test)")
+	cases := map[string]struct {
+		op, name string
+		model    bool
+	}{
+		"set target":             {"replace", targetHeader, true},
+		"remove model header":    {"remove", modelHeader, true},
+		"set requested model":    {"replace", requestedHeader, true},
+		"remove requested model": {"remove", requestedHeader, false},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			oldReplace, oldRemove := replaceHeader, removeHeader
+			t.Cleanup(func() { replaceHeader, removeHeader = oldReplace, oldRemove })
+			if c.op == "replace" {
+				replaceHeader = func(k, v string) error {
+					if k == c.name {
+						return errHost
+					}
+					return oldReplace(k, v)
+				}
+			} else {
+				removeHeader = func(k string) error {
+					if k == c.name {
+						return errHost
+					}
+					return oldRemove(k)
+				}
+			}
+			withHost(t, ruleConfig, func(host test.TestHost) {
+				require.NoError(t, host.SetRouteName(nameRoute))
+				extra := [][2]string{{consumerHeader, "tenant-a"}}
+				if c.model {
+					extra = append(extra, [2]string{modelHeader, "qwen"})
+				}
+				require.Equal(t, types.ActionPause, request(host, extra...))
+				local := host.GetLocalResponse()
+				require.NotNil(t, local)
+				require.Equal(t, uint32(500), local.StatusCode)
+				code, _ := header(local.Headers, errorHeader)
+				require.Equal(t, "binding_failed", code)
+				require.Equal(t, uint64(1), counter(t, host, resultFailed))
+				require.Zero(t, counter(t, host, resultResolved), "a half-rewritten request is not resolved")
+			})
+		})
+	}
 }
