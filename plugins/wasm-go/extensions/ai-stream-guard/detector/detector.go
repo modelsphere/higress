@@ -1,8 +1,11 @@
 // Package detector defines the contract between the ai-stream-guard framework
 // and its detectors. Detectors see normalized events only (never SSE bytes or
 // JSON), keep bounded per-stream state, and report verdicts; the framework owns
-// every stream action.
+// every stream action, and the only clock: a detector is told the time, it
+// never reads it or sets a timer.
 package detector
+
+import "time"
 
 // Field identifies which text field of a choice an Event came from.
 type Field uint8
@@ -48,9 +51,11 @@ type Attr struct {
 type Verdict struct {
 	Detector string
 	Action   Action
-	Choice   int
-	Reason   string
-	Attrs    []Attr
+	// Choice is the choice index that triggered, or -1 when the verdict is
+	// about the whole stream (timed detectors).
+	Choice int
+	Reason string
+	Attrs  []Attr
 }
 
 // Detector is built once from config and shared by all streams.
@@ -65,6 +70,19 @@ type Detector interface {
 type StreamState interface {
 	// OnEvent returns nil to let the stream continue.
 	OnEvent(ev *Event) *Verdict
+}
+
+// TimedState is implemented by stream states that can fire when nothing
+// arrives. The framework calls Start once, when the stream's clock starts:
+// when a streaming request has gone upstream, or else when the response is
+// admitted for inspection; OnData for every complete SSE event that has a data field
+// (text or not; comments are not data); and OnTick periodically until the
+// stream ends or is cut. OnTick returns nil to let the stream continue.
+type TimedState interface {
+	StreamState
+	Start(now time.Time)
+	OnData(now time.Time)
+	OnTick(now time.Time) *Verdict
 }
 
 // FieldSet is a small set of Fields.

@@ -22,3 +22,5 @@ require (
 	github.com/tidwall/sjson v1.2.5 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace github.com/higress-group/wasm-go => github.com/modelsphere/wasm-go v1.2.1-modelsphere.1

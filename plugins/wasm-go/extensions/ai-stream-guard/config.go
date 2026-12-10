@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/tidwall/gjson"
 
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector"
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector/repetition"
+	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector/timeout"
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/stream"
 )
 
@@ -19,6 +21,9 @@ const defaultFinishReason = "content_filter"
 type pluginConfig struct {
 	detectors []detector.Detector
 	cutoff    stream.Cutoff
+	// firstToken: a first_token_timeout detector is configured, so streaming
+	// requests are armed when they go upstream (their body is read).
+	firstToken bool
 	// counters caches defined metrics; shared by the global config and the
 	// rules derived from it.
 	counters map[string]proxywasm.MetricCounter
@@ -37,6 +42,14 @@ var detectorFactories = map[string]detectorFactory{
 	"repetition": {
 		allowedKeys: []string{"max_period", "min_repeated_chunks", "fields"},
 		build:       buildRepetition,
+	},
+	"first_token_timeout": {
+		allowedKeys: []string{"timeout_ms"},
+		build:       buildTimeout(timeout.FirstToken, timeout.DefaultFirstTokenTimeout),
+	},
+	"stall_timeout": {
+		allowedKeys: []string{"timeout_ms"},
+		build:       buildTimeout(timeout.Stall, timeout.DefaultStallTimeout),
 	},
 }
 
@@ -76,8 +89,31 @@ func parseConfigOver(json gjson.Result, base pluginConfig, cfg *pluginConfig) er
 	if len(out.detectors) == 0 {
 		return errors.New("detectors: must be a non-empty list")
 	}
+	if hasTimedDetector(out.detectors) {
+		registerWatchTick()
+	}
+	out.firstToken = hasTimeoutKind(out.detectors, timeout.FirstToken)
 	*cfg = out
 	return nil
+}
+
+// hasTimedDetector reports whether any detector needs the watch tick.
+func hasTimedDetector(dets []detector.Detector) bool {
+	for _, d := range dets {
+		if _, ok := d.(*timeout.Detector); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasTimeoutKind(dets []detector.Detector, kind timeout.Kind) bool {
+	for _, d := range dets {
+		if td, ok := d.(*timeout.Detector); ok && td.Kind() == kind {
+			return true
+		}
+	}
+	return false
 }
 
 func parseDetectors(list gjson.Result) ([]detector.Detector, error) {
@@ -89,6 +125,7 @@ func parseDetectors(list gjson.Result) ([]detector.Detector, error) {
 		return nil, errors.New("detectors: must be a non-empty list")
 	}
 	names := map[string]bool{}
+	timedKinds := map[timeout.Kind]bool{}
 	var out []detector.Detector
 	for i, entry := range entries {
 		d, err := parseDetector(entry)
@@ -99,6 +136,14 @@ func parseDetectors(list gjson.Result) ([]detector.Detector, error) {
 			return nil, fmt.Errorf("detectors[%d]: duplicate name %q", i, d.Name())
 		}
 		names[d.Name()] = true
+		// Two detectors of one timed kind would watch the same gap with two
+		// clocks; the shorter always wins, so the second can only mislead.
+		if td, ok := d.(*timeout.Detector); ok {
+			if timedKinds[td.Kind()] {
+				return nil, fmt.Errorf("detectors[%d]: at most one %q detector", i, entry.Get("type").String())
+			}
+			timedKinds[td.Kind()] = true
+		}
 		out = append(out, d)
 	}
 	return out, nil
@@ -166,6 +211,16 @@ func buildRepetition(name string, action detector.Action, entry gjson.Result) (d
 		MinRepeatedChunks: minChunks,
 		Fields:            fields,
 	})
+}
+
+func buildTimeout(kind timeout.Kind, def time.Duration) func(string, detector.Action, gjson.Result) (detector.Detector, error) {
+	return func(name string, action detector.Action, entry gjson.Result) (detector.Detector, error) {
+		ms, err := optionalInt(entry, "timeout_ms", int(def.Milliseconds()))
+		if err != nil {
+			return nil, err
+		}
+		return timeout.New(name, action, kind, time.Duration(ms)*time.Millisecond)
+	}
 }
 
 func parseFields(f gjson.Result) (detector.FieldSet, error) {

@@ -3,12 +3,14 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector"
 	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector/repetition"
+	"github.com/alibaba/higress/plugins/wasm-go/extensions/ai-stream-guard/detector/timeout"
 )
 
 func parse(t *testing.T, js string) (pluginConfig, error) {
@@ -87,6 +89,15 @@ func TestParseRejects(t *testing.T) {
 		"finish_reason bad":    `{"detectors":[{"type":"repetition"}],"cutoff":{"finish_reason":"loop_detected"}}`,
 		"cutoff not object":    `{"detectors":[{"type":"repetition"}],"cutoff":"stop"}`,
 		"message not a string": `{"detectors":[{"type":"repetition"}],"cutoff":{"message":1}}`,
+		"timeout below 1s":     `{"detectors":[{"type":"stall_timeout","timeout_ms":999}]}`,
+		"timeout above 1h":     `{"detectors":[{"type":"first_token_timeout","timeout_ms":3600001}]}`,
+		"timeout zero":         `{"detectors":[{"type":"stall_timeout","timeout_ms":0}]}`,
+		"timeout not integer":  `{"detectors":[{"type":"stall_timeout","timeout_ms":1500.5}]}`,
+		"timeout string":       `{"detectors":[{"type":"stall_timeout","timeout_ms":"600s"}]}`,
+		"timeout unknown key":  `{"detectors":[{"type":"stall_timeout","timeout":600000}]}`,
+		"timeout with fields":  `{"detectors":[{"type":"stall_timeout","fields":["content"]}]}`,
+		"two stall_timeout":    `{"detectors":[{"type":"stall_timeout"},{"name":"s2","type":"stall_timeout","timeout_ms":5000}]}`,
+		"two first_token":      `{"detectors":[{"type":"first_token_timeout"},{"name":"f2","type":"first_token_timeout"}]}`,
 	}
 	for name, js := range cases {
 		_, err := parse(t, js)
@@ -126,4 +137,35 @@ func TestParseRuleOverridesGlobal(t *testing.T) {
 	err = parseRuleConfig(gjson.Parse(`{"_match_route_":["r"],"cutoff":{"finish_reason":"stop"}}`), pluginConfig{}, &rule)
 	require.Error(t, err)
 	require.True(t, strings.Contains(err.Error(), "detectors"))
+}
+
+func timeoutOf(t *testing.T, d detector.Detector) *timeout.Detector {
+	t.Helper()
+	td, ok := d.(*timeout.Detector)
+	require.True(t, ok)
+	return td
+}
+
+func TestParseTimeoutDetectors(t *testing.T) {
+	cfg, err := parse(t, `{"detectors":[{"type":"repetition"},{"type":"first_token_timeout"},{"type":"stall_timeout"}]}`)
+	require.NoError(t, err)
+	require.Len(t, cfg.detectors, 3)
+	ft, st := timeoutOf(t, cfg.detectors[1]), timeoutOf(t, cfg.detectors[2])
+	require.Equal(t, "first_token_timeout", ft.Name())
+	require.Equal(t, timeout.FirstToken, ft.Kind())
+	require.Equal(t, "stall_timeout", st.Name())
+	require.Equal(t, timeout.Stall, st.Kind())
+	require.Equal(t, 300*time.Second, ft.Timeout())
+	require.Equal(t, 600*time.Second, st.Timeout())
+	require.True(t, hasTimedDetector(cfg.detectors))
+
+	cfg, err = parse(t, `{"detectors":[{"name":"ttft","type":"first_token_timeout","timeout_ms":1000},{"type":"stall_timeout","timeout_ms":3600000}]}`)
+	require.NoError(t, err)
+	require.Equal(t, "ttft", cfg.detectors[0].Name())
+	require.Equal(t, time.Second, timeoutOf(t, cfg.detectors[0]).Timeout())
+	require.Equal(t, time.Hour, timeoutOf(t, cfg.detectors[1]).Timeout())
+
+	cfg, err = parse(t, `{"detectors":[{"type":"repetition"}]}`)
+	require.NoError(t, err)
+	require.False(t, hasTimedDetector(cfg.detectors))
 }
